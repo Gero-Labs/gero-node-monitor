@@ -37,8 +37,9 @@ jobs:
           bash -n scripts/smoke-test.sh
           bash -n scripts/update-pins.sh
           bash -n scripts/smoke-test-shell.sh
+          bash -n scripts/smoke-test-install.sh
           # Advisory for now: the existing scripts predate this check.
-          shellcheck -S error install.sh gero-node-monitor.sh scripts/smoke-test.sh scripts/smoke-test-shell.sh || true
+          shellcheck -S error install.sh gero-node-monitor.sh scripts/smoke-test.sh scripts/smoke-test-shell.sh scripts/smoke-test-install.sh || true
 
       - name: Unit tests (python agent)
         run: python3 -m unittest discover -s tests -v
@@ -51,6 +52,9 @@ jobs:
       # the pinned bytes still hash to what install.sh claims.
       - name: Verify installer pins
         run: ./scripts/verify-pins.sh
+
+      - name: Smoke test (installer)
+        run: ./scripts/smoke-test-install.sh
 
       # The shell agent is what install.sh places and what the systemd unit
       # runs, so it is the implementation operators actually expose.

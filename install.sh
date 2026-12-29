@@ -12,7 +12,7 @@ NC='\033[0m'
 
 echo -e "${CYAN}"
 echo "  ╔═══════════════════════════════════════╗"
-echo "  ║       Gero Node Monitor v1.0.0        ║"
+echo "  ║          Gero Node Monitor            ║"
 echo "  ║   Cardano SPO Monitoring Agent        ║"
 echo "  ╚═══════════════════════════════════════╝"
 echo -e "${NC}"
@@ -36,7 +36,7 @@ fi
 echo -e "${GREEN}Prerequisites OK${NC}"
 
 # Download
-INSTALL_DIR="/usr/local/bin"
+INSTALL_DIR="${GERO_MONITOR_INSTALL_DIR:-/usr/local/bin}"
 CONFIG_DIR="${HOME}/.gero-node-monitor"
 
 # Pinned revision, with the SHA-256 of each file as fetched at that revision.
@@ -104,10 +104,24 @@ sudo install -m 0755 "${TMP_DL}/gero-node-monitor.sh" "${INSTALL_DIR}/gero-node-
 
 echo -e "${GREEN}Installed gero-node-monitor.sh (checksum verified)${NC}"
 
-# Create config
+# Create a config on the first install. An update keeps the operator's own.
+CONFIG_FILE="${CONFIG_DIR}/config.json"
+UPDATED=false
 echo ""
-echo "Creating configuration..."
-"${INSTALL_DIR}/gero-node-monitor.sh" --config
+if [[ -f "$CONFIG_FILE" ]]; then
+  UPDATED=true
+  echo "Keeping your existing configuration: ${CONFIG_FILE}"
+  if [[ -z "$(jq -r '.authToken // ""' "$CONFIG_FILE")" ]]; then
+    echo ""
+    echo -e "${RED}Your configuration has no authToken.${NC}"
+    echo "Without one, the agent only starts when \"host\" is 127.0.0.1."
+    echo "Create a token with:  openssl rand -hex 32"
+    echo "Then set it as \"authToken\" in ${CONFIG_FILE}"
+  fi
+else
+  echo "Creating configuration..."
+  "${INSTALL_DIR}/gero-node-monitor.sh" --config
+fi
 
 # Install systemd service
 echo ""
@@ -138,6 +152,11 @@ echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━�
 echo -e "Edit config:  ${GREEN}${CONFIG_DIR}/config.json${NC}"
 echo -e "Default port: ${GREEN}12798${NC}"
 echo ""
-echo "In Gero Wallet → Pool Operator → Node Monitor:"
-echo -e "  Enter URL:  ${GREEN}http://your-node-ip:12798${NC}"
+if [[ "$UPDATED" == true ]]; then
+  echo "Restart the agent to run the new version."
+  echo ""
+fi
+echo "In Gero Wallet → Pool Operator → Node Monitor, enter the agent's URL and authToken."
+echo "The wallet needs https:// to reach another machine, for example through a"
+echo "reverse proxy. Over an SSH tunnel, use http://localhost:12798."
 echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
