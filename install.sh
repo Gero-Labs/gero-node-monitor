@@ -53,8 +53,8 @@ CONFIG_DIR="${HOME}/.gero-node-monitor"
 #
 # To move the pin: update GERO_MONITOR_REF, then run scripts/update-pins.sh
 # to recompute the two checksums below.
-GERO_MONITOR_REF="${GERO_MONITOR_REF:-2c9273429d2ff72ec4e31e4f6eab35d8b9082e52}"
-SCRIPT_SHA256="787301e0814dd6c598670af2988e3963341b2e057c62267b6d18e33a3133232b"
+GERO_MONITOR_REF="${GERO_MONITOR_REF:-48917f61c2556e8c5c35c4ac0340ac9f2d83ea7f}"
+SCRIPT_SHA256="7d9d75955a13cf835f334088c6b28ac3334418a336007a81973b16fc2773c43f"
 SERVICE_SHA256="1c98d8d005a82024786b3b7aac242c23061462a5840fc07b6915ce2810be94d1"
 
 RAW_BASE="https://raw.githubusercontent.com/Gero-Labs/gero-node-monitor/${GERO_MONITOR_REF}"
