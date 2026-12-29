@@ -8,8 +8,8 @@ The installer is pinned: it downloads a fixed revision and verifies the SHA-256
 of every file before placing anything on the system.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Gero-Labs/gero-node-monitor/v1.1.0/install.sh -o install.sh
-sha256sum install.sh          # compare against the checksum in the v1.1.0 release notes
+curl -fsSL https://raw.githubusercontent.com/Gero-Labs/gero-node-monitor/v1.2.0/install.sh -o install.sh
+sha256sum install.sh          # compare against the checksum in the v1.2.0 release notes
 bash install.sh
 ```
 
