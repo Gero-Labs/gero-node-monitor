@@ -8,10 +8,14 @@ The installer is pinned: it downloads a fixed revision and verifies the SHA-256
 of every file before placing anything on the system.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Gero-Labs/gero-node-monitor/v1.2.0/install.sh -o install.sh
-sha256sum install.sh          # compare against the checksum in the v1.2.0 release notes
+curl -fsSL https://raw.githubusercontent.com/Gero-Labs/gero-node-monitor/v1.2.1/install.sh -o install.sh
+sha256sum install.sh          # compare against the checksum in the v1.2.1 release notes
 bash install.sh
 ```
+
+To update, run the same commands and restart the agent. The installer keeps an
+existing `~/.gero-node-monitor/config.json`. Running an agent with `--config`
+yourself replaces it.
 
 Downloading first and checking the hash is the point - piping straight to
 `bash` runs whatever is served before you can look at it.
