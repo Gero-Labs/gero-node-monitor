@@ -7,14 +7,17 @@ Lightweight monitoring agent for Cardano block producer nodes.
 import hmac
 import json
 import os
+import re
 import secrets
+import shutil
 import subprocess
+import tempfile
 import time
 import sys
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.0.0"
+VERSION = "1.2.0"
 CONFIG_DIR = os.path.expanduser("~/.gero-node-monitor")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 CACHE_DIR = os.path.join(CONFIG_DIR, "cache")
@@ -376,60 +379,82 @@ def handle_blocks(epoch=None, limit=50):
         return {"blocks": [], "error": str(e)}
 
 
+def run_cli(*args, timeout=60):
+    """Run cardano-cli and raise when it fails, so a failed step stops the rotation."""
+    result = subprocess.run([CFG["cardanoCliPath"], *args], capture_output=True, text=True, timeout=timeout)
+    if result.returncode != 0:
+        raise RuntimeError(f"cardano-cli {args[2]} failed: {result.stderr.strip() or result.stdout.strip()}")
+
+
+def install_files(names, src_dir, dst_dir):
+    """Move the named files into dst_dir. If any move fails, put every old file back."""
+    done = []
+    try:
+        for name in names:
+            dst = os.path.join(dst_dir, name)
+            old = os.path.join(src_dir, f"old-{name}") if os.path.exists(dst) else None
+            if old:
+                os.link(dst, old)
+            os.replace(os.path.join(src_dir, name), dst)
+            done.append((old, dst))
+    except Exception:
+        for old, dst in reversed(done):
+            if old:
+                os.replace(old, dst)
+            else:
+                os.remove(dst)
+        raise
+
+
 def handle_kes_rotate(cold_key_hex=None, gpg_passphrase=None):
     """Rotate KES keys using cardano-cli.
 
     Accepts either:
     - cold_key_hex: Raw cold key hex from wallet (decrypted via PassKey)
     - gpg_passphrase: GPG passphrase to decrypt cold.skey.gpg on disk
+    With neither, an existing cold.skey is used.
 
-    Steps:
-    1. Write cold key to temp file (from hex or GPG decrypt)
-    2. Generate new KES keypair
-    3. Increment op cert counter
-    4. Sign new op cert with cold key
-    5. Remove temp cold key
-    6. Restart node
+    Everything is built in a private work directory next to the pool files and
+    moved into place only once every step has succeeded, so a failed rotation
+    leaves the pool as it was. A cold.skey already on disk is only ever read.
     """
     pool_dir = os.path.dirname(CFG["vrfSkeyPath"])
     cold_skey_gpg = os.path.join(pool_dir, "cold.skey.gpg")
     cold_skey = os.path.join(pool_dir, "cold.skey")
     cold_counter = os.path.join(pool_dir, "cold.counter")
-    hot_skey = os.path.join(pool_dir, "hot.skey")
-    hot_vkey = os.path.join(pool_dir, "hot.vkey")
-    op_cert = os.path.join(pool_dir, "op.cert")
-    kes_start_file = os.path.join(pool_dir, "kes.start")
 
     steps = []
-    cold_key_written = False
+    work_dir = None
 
     try:
+        if cold_key_hex and not (isinstance(cold_key_hex, str) and re.fullmatch(r"[0-9a-fA-F]{64}", cold_key_hex)):
+            return {"error": "The cold key must be 64 hexadecimal characters"}
+
+        # mkdtemp creates the directory with mode 0700
+        work_dir = tempfile.mkdtemp(prefix=".kes-rotate-", dir=pool_dir)
+
         # Step 1: Get cold key
         if cold_key_hex:
             # Cold key sent from wallet (decrypted via PassKey)
-            cold_skey_content = json.dumps({
-                "type": "StakePoolSigningKey_ed25519",
-                "description": "Stake Pool Signing Key",
-                "cborHex": "5820" + cold_key_hex
-            })
-            with open(cold_skey, "w") as f:
-                f.write(cold_skey_content)
-            pool_stat = os.stat(pool_dir)
-            os.chown(cold_skey, pool_stat.st_uid, pool_stat.st_gid)
-            os.chmod(cold_skey, 0o400)
-            cold_key_written = True
+            cold_skey = os.path.join(work_dir, "cold.skey")
+            with open(os.open(cold_skey, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                json.dump({
+                    "type": "StakePoolSigningKey_ed25519",
+                    "description": "Stake Pool Signing Key",
+                    "cborHex": "5820" + cold_key_hex
+                }, f)
             steps.append("Cold key received from wallet")
         elif gpg_passphrase:
             # Decrypt from GPG on disk
             if not os.path.exists(cold_skey_gpg):
                 return {"error": "No cold.skey.gpg found on node"}
+            cold_skey = os.path.join(work_dir, "cold.skey")
             result = subprocess.run(
                 ["gpg", "--batch", "--yes", "--passphrase-fd", "0", "--output", cold_skey, "--decrypt", cold_skey_gpg],
                 input=gpg_passphrase, capture_output=True, text=True, timeout=30
             )
             if result.returncode != 0:
                 return {"error": f"GPG decrypt failed: {result.stderr.strip()}"}
-            cold_key_written = True
             steps.append("Cold key decrypted from GPG")
         elif os.path.exists(cold_skey):
             steps.append("Using existing cold.skey")
@@ -449,49 +474,43 @@ def handle_kes_rotate(cold_key_hex=None, gpg_passphrase=None):
         current_kes_period = current_slot // slots_per_kes
         steps.append(f"Current KES period: {current_kes_period}")
 
-        # Remove immutable flags and make pool files writable for rotation
-        pool_files = [hot_skey, hot_vkey, op_cert, cold_counter, kes_start_file]
-        existing_files = [f for f in pool_files if os.path.exists(f)]
-        if existing_files:
-            subprocess.run(["chattr", "-i"] + existing_files, capture_output=True, timeout=10)
-            for f in existing_files:
-                os.chmod(f, 0o600)
-
         # Step 3: Generate new KES keypair
-        result = run_cmd(
-            f'{CFG["cardanoCliPath"]} latest node key-gen-KES '
-            f'--signing-key-file {hot_skey} '
-            f'--verification-key-file {hot_vkey}'
+        work = lambda name: os.path.join(work_dir, name)
+        run_cli(
+            "latest", "node", "key-gen-KES",
+            "--signing-key-file", work("hot.skey"),
+            "--verification-key-file", work("hot.vkey"),
         )
         steps.append("New KES keypair generated")
 
-        # Step 4: Issue new operational certificate
-        result = run_cmd(
-            f'{CFG["cardanoCliPath"]} latest node issue-op-cert '
-            f'--kes-verification-key-file {hot_vkey} '
-            f'--cold-signing-key-file {cold_skey} '
-            f'--operational-certificate-issue-counter-file {cold_counter} '
-            f'--kes-period {current_kes_period} '
-            f'--out-file {op_cert}'
+        # Step 4: Issue new operational certificate. cardano-cli increments the
+        # counter file, so it works on a copy.
+        shutil.copyfile(cold_counter, work("cold.counter"))
+        run_cli(
+            "latest", "node", "issue-op-cert",
+            "--kes-verification-key-file", work("hot.vkey"),
+            "--cold-signing-key-file", cold_skey,
+            "--operational-certificate-issue-counter-file", work("cold.counter"),
+            "--kes-period", str(current_kes_period),
+            "--out-file", work("op.cert"),
         )
         steps.append(f"New op cert issued (KES period {current_kes_period})")
 
         # Save KES start period
-        with open(kes_start_file, "w") as f:
+        with open(work("kes.start"), "w") as f:
             f.write(str(current_kes_period))
 
-        # Restore ownership and read-only permissions
-        # Get original owner from pool directory
+        # Step 5: Install the new files, owned like the pool directory and read-only
+        pool_files = ["hot.skey", "hot.vkey", "op.cert", "cold.counter", "kes.start"]
         pool_stat = os.stat(pool_dir)
-        for f in pool_files:
-            if os.path.exists(f):
-                os.chown(f, pool_stat.st_uid, pool_stat.st_gid)
-                os.chmod(f, 0o400)
-
-        # Step 5: Re-encrypt and remove decrypted cold key
-        if cold_key_written and os.path.exists(cold_skey):
-            os.remove(cold_skey)
-            steps.append("Cold key removed from disk")
+        for name in pool_files:
+            os.chown(work(name), pool_stat.st_uid, pool_stat.st_gid)
+            os.chmod(work(name), 0o400)
+        existing_files = [os.path.join(pool_dir, n) for n in pool_files if os.path.exists(os.path.join(pool_dir, n))]
+        if existing_files and shutil.which("chattr"):
+            subprocess.run(["chattr", "-i"] + existing_files, capture_output=True, timeout=10)
+        install_files(pool_files, work_dir, pool_dir)
+        steps.append("New files installed")
 
         # Step 6: Restart node
         restart_result = subprocess.run(
@@ -511,10 +530,11 @@ def handle_kes_rotate(cold_key_hex=None, gpg_passphrase=None):
         }
 
     except Exception as e:
-        # Clean up decrypted cold key on error
-        if cold_key_written and os.path.exists(cold_skey):
-            os.remove(cold_skey)
         return {"error": str(e), "steps": steps}
+    finally:
+        # Holds the cold key when one was sent or decrypted
+        if work_dir:
+            shutil.rmtree(work_dir)
 
 
 def handle_peers():
@@ -924,7 +944,7 @@ class Handler(BaseHTTPRequestHandler):
         if not token:
             return True
         auth = self.headers.get("Authorization", "")
-        if not hmac.compare_digest(auth, f"Bearer {token}"):
+        if not hmac.compare_digest(auth.encode(), f"Bearer {token}".encode()):
             self.send_json({"error": "Unauthorized"}, 401)
             return False
         return True
@@ -938,6 +958,10 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if path == "/kes-rotate":
+                # Changes the pool's keys, so it is never open, not even locally.
+                if not CFG.get("authToken", ""):
+                    self.send_json({"error": "KES rotation needs an authToken in the agent's config"}, 403)
+                    return
                 body = self.read_body()
                 self.send_json(handle_kes_rotate(
                     cold_key_hex=body.get("coldKeyHex"),
@@ -1080,18 +1104,20 @@ def main():
     print(f"\033[0;36m[gero-monitor]\033[0m Pool ID: {CFG['poolId']}")
     print(f"\033[0;36m[gero-monitor]\033[0m Node socket: {CFG['cardanoNodeSocket']}")
 
-    # Opt-in, and it was not always so. `tunnel` defaulted to True while
-    # `authToken` defaulted to "" and the auth check was skipped whenever the
-    # token was empty — so a first run published every endpoint, including
-    # /leader-schedule, on a public HTTPS URL with no authentication at all.
-    # Inbound firewall rules never helped: cloudflared dials out.
+    # Anything reachable from outside this machine needs a token.
+    use_tunnel = CFG.get("tunnel", False)
+    exposed = "open a public tunnel" if use_tunnel else None
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        exposed = exposed or f"listen on {host or 'every address'}"
+    if exposed and not CFG.get("authToken", ""):
+        print(f"\033[1;33m[gero-monitor]\033[0m Refusing to {exposed} with no authToken set.")
+        print(f"\033[1;33m[gero-monitor]\033[0m Add one to {CONFIG_FILE} — any long random string:")
+        print(f"\033[1;33m[gero-monitor]\033[0m   \"authToken\": \"{secrets.token_urlsafe(32)}\"")
+        print(f"\033[1;33m[gero-monitor]\033[0m Then enter the same token for this node in Gero Wallet.")
+        sys.exit(1)
+
     tunnel_url = None
-    if CFG.get("tunnel", False):
-        if not CFG.get("authToken", ""):
-            print(f"\033[1;33m[gero-monitor]\033[0m Refusing to open a public tunnel with no authToken set.")
-            print(f"\033[1;33m[gero-monitor]\033[0m Add one to {CONFIG_FILE} — any long random string:")
-            print(f"\033[1;33m[gero-monitor]\033[0m   \"authToken\": \"{secrets.token_urlsafe(32)}\"")
-            sys.exit(1)
+    if use_tunnel:
         print(f"\033[0;36m[gero-monitor]\033[0m Starting Cloudflare tunnel...")
         tunnel_url = start_cloudflare_tunnel(port)
         if tunnel_url:
@@ -1111,7 +1137,7 @@ def main():
         else:
             print(f"\033[1;33m[gero-monitor]\033[0m Tunnel not available — local access only on {host}:{port}")
     else:
-        print(f"\033[0;36m[gero-monitor]\033[0m Tunnel off — local access only on {host}:{port}")
+        print(f"\033[0;36m[gero-monitor]\033[0m Tunnel off — reachable on {host}:{port} only")
         print(f"\033[0;36m[gero-monitor]\033[0m For remote access set \"tunnel\": true and \"authToken\" in {CONFIG_FILE}")
 
     print(f"\033[0;36m[gero-monitor]\033[0m Listening on {host}:{port}")
@@ -1161,7 +1187,9 @@ def create_config():
 
     config = {
         "port": 12799,
-        "host": "0.0.0.0",
+        "host": "127.0.0.1",
+        # Opt in with `--config --tunnel`, or by editing this file.
+        "tunnel": "--tunnel" in sys.argv,
         "cardanoNodeSocket": node_socket,
         "cardanoCliPath": find_bin("cardano-cli"),
         "cncliPath": find_bin("cncli"),
@@ -1174,13 +1202,13 @@ def create_config():
         "topologyPath": f"{cnode_home}/files/topology.json",
         "prometheusPort": 12798,
         "allowedOrigins": ["*"],
-        # Generated per-install. The monitor serves the pool's leader schedule,
-        # so an unauthenticated instance on a public tunnel hands out the exact
-        # slots this block producer is due to mint.
+        # Generated per install. Required on every request.
         "authToken": secrets.token_urlsafe(32),
     }
 
-    with open(CONFIG_FILE, "w") as f:
+    # Holds the token, so only the owner may read it.
+    with open(os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        os.fchmod(f.fileno(), 0o600)
         json.dump(config, f, indent=2)
 
     print(f"\033[0;32m[gero-monitor]\033[0m Config created: {CONFIG_FILE}")
@@ -1188,6 +1216,7 @@ def create_config():
     print(f"\033[0;36m[gero-monitor]\033[0m VRF skey: {vrf_skey or 'NOT FOUND — edit config manually'}")
     print(f"\033[0;36m[gero-monitor]\033[0m Node socket: {node_socket}")
     print(f"\033[0;36m[gero-monitor]\033[0m Auth token: {config['authToken']}")
+    print(f"\033[0;36m[gero-monitor]\033[0m Enter the token in Gero Wallet together with this node's URL.")
     print(f"\033[0;36m[gero-monitor]\033[0m Edit config if needed, then run: python3 {sys.argv[0]}")
 
 

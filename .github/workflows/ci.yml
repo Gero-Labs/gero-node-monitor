@@ -40,6 +40,9 @@ jobs:
           # Advisory for now: the existing scripts predate this check.
           shellcheck -S error install.sh gero-node-monitor.sh scripts/smoke-test.sh scripts/smoke-test-shell.sh || true
 
+      - name: Unit tests (python agent)
+        run: python3 -m unittest discover -s tests -v
+
       - name: Smoke test (python agent)
         run: ./scripts/smoke-test.sh
 

@@ -213,7 +213,7 @@ Simple health check.
 ```json
 {
   "status": "ok",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "nodeConnected": true
 }
 ```
@@ -234,16 +234,16 @@ Note that inbound firewall rules do not constrain this — `cloudflared` makes a
 outbound connection. The tunnel therefore requires `authToken` to be set; the
 agent refuses to start otherwise.
 
-For remote access without the tunnel, keep `"tunnel": false` and use a reverse
+Turn it on during setup with `python3 gero-node-monitor-server.py --config --tunnel`,
+or by editing the config. For remote access without the tunnel, keep `"tunnel": false` and use a reverse
 proxy with HTTPS, an SSH tunnel, or WireGuard.
 
 ### Authentication
 `authToken` is generated at install time and required on every request as
 `Authorization: Bearer <token>`. The comparison is constant-time.
 
-Leaving it empty disables the check — acceptable only for a local-only instance
-(`"tunnel": false` and `host` on loopback), never for anything reachable off the
-machine.
+Leaving it empty disables the check. The agent then only starts as a local-only
+instance (`"tunnel": false` and `host` on loopback), and KES rotation is off.
 
 > **Upgrading from an earlier version?** Older releases shipped `"authToken": ""`
 > with `tunnel` defaulting to **on**, and skipped the auth check entirely when the
@@ -251,17 +251,18 @@ machine.
 > authentication. If you ran one, assume the URL was reachable, set an `authToken`,
 > and restart. The old tunnel URL stops working once the agent restarts.
 
-> **Wallet support:** sending the token requires Gero Wallet with
-> [gerowallet#1014](https://github.com/Gero-Labs/gerowallet/pull/1014). Older
-> builds cannot authenticate, so a token-protected agent is unreachable from them.
+> **Wallet support:** reading status with a token works in Gero Wallet 2.8.4.
+> Rotating KES keys from the wallet with a token needs a later release.
+
+### KES rotation
+`POST /kes-rotate` (Python agent only) replaces the pool's KES key and operational
+certificate and restarts the node. It is refused when no `authToken` is set, even
+on a local-only instance. New files are installed only after every step has
+succeeded, and a `cold.skey` already on the server is never changed or deleted.
 
 ### CORS
-By default allows all origins (`*`). Restrict to your extension ID:
-```json
-{
-  "allowedOrigins": ["chrome-extension://your-extension-id"]
-}
-```
+Every origin is allowed; `authToken` is the access control. `allowedOrigins` is
+not enforced.
 
 ## Running as a Service
 
@@ -270,16 +271,6 @@ By default allows all origins (`*`). Restrict to your extension ID:
 sudo cp gero-node-monitor.service /etc/systemd/system/
 sudo systemctl enable gero-node-monitor
 sudo systemctl start gero-node-monitor
-```
-
-### Docker
-```bash
-docker run -d \
-  --name gero-node-monitor \
-  -p 12798:12798 \
-  -v /opt/cardano/cnode:/cnode:ro \
-  -v /run/cardano-node:/run/cardano-node:ro \
-  gerolabs/gero-node-monitor
 ```
 
 ## Implementation Notes

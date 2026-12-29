@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.2.0"
 CONFIG_DIR="${HOME}/.gero-node-monitor"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 CACHE_DIR="${CONFIG_DIR}/cache"
